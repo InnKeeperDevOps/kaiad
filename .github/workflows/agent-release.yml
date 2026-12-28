@@ -48,18 +48,27 @@ jobs:
           DISPATCH_TAG: ${{ inputs.tag }}
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            tag="${DISPATCH_TAG}"
+            ref="${DISPATCH_TAG}"
           else
-            tag="${GITHUB_REF_NAME}"
+            ref="${GITHUB_REF_NAME}"
           fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           # Bare version the agent reports (transport.Version via ldflags):
           # strip a leading "agent-v" / "v" so it matches the control
           # plane's KAIAD_AGENT_VERSION / latestAgentVersion format
           # ("0.1.32", not "v0.1.32").
-          version="${tag#agent-}"
+          version="${ref#agent-}"
           version="${version#v}"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+          # Image tag: tag pushes (v* or agent-v*) both publish :v<version>,
+          # so an agent-only re-release (agent-vX.Y.Z) lands on the same
+          # :vX.Y.Z image tag as the main release. Manual dispatch keeps
+          # its input tag verbatim (e.g. "dev").
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${ref}"
+          else
+            tag="v${version}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -102,6 +111,10 @@ jobs:
           platforms: linux/amd64,linux/arm64
           build-args: |
             AGENT_VERSION=${{ steps.ver.outputs.version }}
+          # push: true is REQUIRED; build-push-action defaults to false.
+          # (Dropped in d76deae, so v0.1.32 built the image without
+          # publishing it; restored 2026-12-28.)
+          push: true
           tags: ${{ steps.tags.outputs.tags }}
           provenance: false
           # GHA-backed buildx cache so repeat builds reuse layers.

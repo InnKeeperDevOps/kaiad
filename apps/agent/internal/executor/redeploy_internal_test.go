@@ -130,10 +130,18 @@ func TestRenderK8sManifestsImagePullSecret(t *testing.T) {
 		t.Fatalf("parse: %v", err)
 	}
 
-	// Unset: no imagePullSecrets stanza.
+	// Unset: falls back to the documented default kaiad-pull (what agents
+	// up to 0.1.31 rendered). Regression: 0.1.32 dropped the stanza and
+	// service pods hit ImagePullBackOff on tcgtrade-dev (2026-12-28).
 	t.Setenv("KAIAD_IMAGE_PULL_SECRET", "")
+	if y := renderK8sManifests(in, "prod"); !strings.Contains(y, "imagePullSecrets:") || !strings.Contains(y, `- name: "kaiad-pull"`) {
+		t.Fatalf("unset KAIAD_IMAGE_PULL_SECRET must render default kaiad-pull:\n%s", y)
+	}
+
+	// "none": explicitly no imagePullSecrets stanza.
+	t.Setenv("KAIAD_IMAGE_PULL_SECRET", "None")
 	if strings.Contains(renderK8sManifests(in, "prod"), "imagePullSecrets") {
-		t.Fatal("imagePullSecrets emitted when KAIAD_IMAGE_PULL_SECRET unset")
+		t.Fatal("imagePullSecrets emitted with KAIAD_IMAGE_PULL_SECRET=none")
 	}
 
 	// Set: Deployment pod spec references the named secret.
@@ -141,6 +149,28 @@ func TestRenderK8sManifestsImagePullSecret(t *testing.T) {
 	yaml := renderK8sManifests(in, "prod")
 	if !strings.Contains(yaml, "imagePullSecrets:") || !strings.Contains(yaml, `- name: "edge-agent-pull"`) {
 		t.Fatalf("rendered Deployment missing imagePullSecrets:\n%s", yaml)
+	}
+}
+
+func TestImagePullSecretName(t *testing.T) {
+	cases := []struct {
+		env          string
+		wantName     string
+		wantExplicit bool
+	}{
+		{"", DefaultImagePullSecret, false},
+		{"   ", DefaultImagePullSecret, false},
+		{"none", "", false},
+		{"NONE", "", false},
+		{"edge-agent-pull", "edge-agent-pull", true},
+		{" kaiad-pull ", "kaiad-pull", true},
+	}
+	for _, c := range cases {
+		t.Setenv("KAIAD_IMAGE_PULL_SECRET", c.env)
+		name, explicit := imagePullSecretName()
+		if name != c.wantName || explicit != c.wantExplicit {
+			t.Errorf("env %q: got (%q,%v), want (%q,%v)", c.env, name, explicit, c.wantName, c.wantExplicit)
+		}
 	}
 }
 

@@ -962,6 +962,29 @@ func kubectlRun(ctx context.Context, args []string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+// DefaultImagePullSecret is the pull Secret name used when the operator
+// doesn't pass KAIAD_IMAGE_PULL_SECRET (KaiadAgent CR without
+// spec.imagePullSecrets). It matches docs/agent/kubernetes.md and what
+// agents up to 0.1.31 rendered; 0.1.32 lost the fallback because that
+// build came from source that never reached git, so service pods got no
+// imagePullSecrets and hit ImagePullBackOff (tcgtrade-dev, 2026-12-28).
+const DefaultImagePullSecret = "kaiad-pull"
+
+// imagePullSecretName resolves the pull Secret for workload Deployments.
+// explicit is true only when KAIAD_IMAGE_PULL_SECRET names a secret
+// (enables delete+recreate self-heal); "none" (any case) disables it.
+func imagePullSecretName() (name string, explicit bool) {
+	v := strings.TrimSpace(os.Getenv("KAIAD_IMAGE_PULL_SECRET"))
+	switch {
+	case v == "":
+		return DefaultImagePullSecret, false
+	case strings.EqualFold(v, "none"):
+		return "", false
+	default:
+		return v, true
+	}
+}
+
 func isAlreadyExists(s string) bool {
 	return strings.Contains(s, "AlreadyExists") || strings.Contains(s, "already exists")
 }
@@ -1294,20 +1317,28 @@ func (e *Executor) redeployKubernetes(ctx context.Context, in redeployInput) Com
 	// so prefer the enrollment token when present.
 	//
 	// delete+recreate on AlreadyExists (create-only can't overwrite) so
-	// a secret previously written with stale/wrong creds self-heals.
-	if ps := strings.TrimSpace(os.Getenv("KAIAD_IMAGE_PULL_SECRET")); ps != "" {
+	// a secret previously written with stale/wrong creds self-heals —
+	// but only when the name was set explicitly via KAIAD_IMAGE_PULL_SECRET.
+	// With the built-in default name an existing Secret is left untouched
+	// (create-if-missing): clusters set up before the env var existed
+	// carry an admin-provided kaiad-pull Secret we must not replace.
+	if ps, explicit := imagePullSecretName(); ps != "" {
 		server := registryHostFromImageRef(in.imageRef)
 		user, pass := "kaiad-agent", strings.TrimSpace(os.Getenv("SM_ENROLLMENT_TOKEN"))
 		if pass == "" {
 			a := registryAuthFromEnv(in.imageRef)
 			server, user, pass = a.ServerAddress, a.Username, a.Password
 		}
+		var recreate []string
+		if explicit {
+			recreate = []string{"delete", "secret", ps, "-n", namespace, "--ignore-not-found=true"}
+		}
 		ensureKubectlCreate(ctx, "pull-secret", namespace, ps,
 			[]string{"create", "secret", "docker-registry", ps, "-n", namespace,
 				"--docker-server=" + server,
 				"--docker-username=" + user,
 				"--docker-password=" + pass},
-			[]string{"delete", "secret", ps, "-n", namespace, "--ignore-not-found=true"})
+			recreate)
 	}
 
 	// Pre-flight NFS leaf-directory creation. A Deployment whose Pod
@@ -1605,9 +1636,10 @@ func renderK8sManifests(in redeployInput, namespace string) string {
 	// threads the KaiadAgent CR's pull-secret name through
 	// KAIAD_IMAGE_PULL_SECRET so the rendered Deployment can reference
 	// it; without this every service pod ErrImagePulls on the private
-	// panel.kaiad.dev/<service> image. The secret must exist in the
-	// deploy namespace (it does for the agent's own namespace).
-	if ps := strings.TrimSpace(os.Getenv("KAIAD_IMAGE_PULL_SECRET")); ps != "" {
+	// panel.kaiad.dev/<service> image. Unset falls back to the documented
+	// default "kaiad-pull" (docs/agent/kubernetes.md), which agents up to
+	// 0.1.31 rendered; "none" disables the stanza.
+	if ps, _ := imagePullSecretName(); ps != "" {
 		fmt.Fprintf(&b, "      imagePullSecrets:\n        - name: %q\n", ps)
 	}
 	// Pod-level securityContext (optional). Each field is emitted

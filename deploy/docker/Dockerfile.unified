@@ -1,7 +1,19 @@
 # syntax=docker/dockerfile:1
 
+# Base images are pinned as tag@sha256 (multi-arch index digest) so a
+# rebuild is reproducible. To refresh after an upstream security
+# release, resolve the same tag's current index digest and replace it
+# everywhere it appears (FROMs and the crane --base / mutate refs):
+#   docker buildx imagetools inspect node:22.24.0-trixie-slim   # "Digest:" line
+#   crane digest golang:1.26.12
+
+# Bare kaiad-agent version: stamped into the bundled agent binary
+# (transport.Version via ldflags) AND exported as KAIAD_AGENT_VERSION,
+# the tag the bundle is published under — one value keeps them in sync.
+ARG KAIAD_AGENT_VERSION=0.1.32
+
 # ── Build stage ────────────────────────────────────────────
-FROM node:22-slim AS build
+FROM node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS build
 WORKDIR /build
 
 # Enable corepack for pnpm
@@ -36,31 +48,44 @@ RUN pnpm run build
 # Built here (not in apps/agent/Dockerfile) so the resulting OCI tarball
 # is baked into the runtime image and pushed to the local registry on
 # first boot — operators don't have to push the agent image themselves.
-FROM golang:1.22-alpine AS agent-build
+FROM golang:1.26.12-alpine3.24@sha256:331a6c8bb44067c328e5bf9b1dece056b1583432ece8f14fd160166c12fc98ef AS agent-build
 WORKDIR /src
 COPY apps/agent/go.mod apps/agent/go.sum ./
 RUN go mod download
 COPY apps/agent .
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/agent ./cmd/agent
+# Same version stamping as apps/agent/Dockerfile's AGENT_VERSION.
+ARG KAIAD_AGENT_VERSION
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
+      -ldflags="-s -w -X github.com/service-monitor/agent/internal/transport.Version=${KAIAD_AGENT_VERSION}" \
+      -o /out/agent ./cmd/agent
 
 # ── Build stage: crane CLI ─────────────────────────────────
 # crane (from go-containerregistry) is the smallest tool that can
 # (a) synthesize a docker image from a base + a layer tarball, and
 # (b) push a saved image to an OCI registry. ~25 MB statically-linked
 # Go binary; we use it both at build time (to assemble the agent
-# bundle) and at runtime (to push it on first boot).
-FROM alpine:3.20 AS crane-bin
-RUN apk add --no-cache curl tar
-RUN curl -sSfL https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz \
-    | tar -xz -C /usr/local/bin crane
+# bundle) and at runtime (to push it on first boot). Built from source
+# with the current Go toolchain (the upstream release binaries lag on
+# Go security patches).
+FROM golang:1.26.12@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS crane-build
+ARG CRANE_VERSION=v0.22.1
+RUN CGO_ENABLED=0 GOBIN=/out go install -trimpath -ldflags="-s -w" \
+      github.com/google/go-containerregistry/cmd/crane@${CRANE_VERSION}
+
+# Small stage the bundle steps below run in: crane + tar.
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS crane-bin
+RUN apk add --no-cache tar
+COPY --from=crane-build /out/crane /usr/local/bin/crane
 
 # ── Build stage: kaiad-agent runtime rootfs ────────────────
 # The bundled k8s agent runs shell steps, Docker operations, and k8s
 # reconciliation against a workspace, which needs git + openssh-client.
-# Base is Debian (NOT alpine/musl) with Node 20, mirroring
-# apps/agent/Dockerfile.
-FROM node:20-bookworm-slim AS agent-runtime
+# Base is Debian (NOT alpine/musl) with Node 22, mirroring
+# apps/agent/Dockerfile. `apt-get upgrade` pulls Debian security fixes
+# newer than the pinned base.
+FROM node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS agent-runtime
 RUN apt-get update \
+ && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends \
       git openssh-client ca-certificates ripgrep curl \
  && rm -rf /var/lib/apt/lists/*
@@ -74,8 +99,9 @@ COPY --from=agent-build /out/agent /usr/local/bin/agent
 # Output /opt/kaiad-agent.tar is a `crane push`-able archive of the
 # agent-runtime rootfs above, baked into the kaiad image so first boot
 # needs no external push step. We layer the FULL runtime filesystem
-# over a debian:bookworm-slim base (the extra base layer is shadowed —
-# simpler than reproducing apt's dependency graph by hand).
+# over a debian:trixie-slim base (same release as the node image, so the
+# extra base layer is shadowed — simpler than reproducing apt's
+# dependency graph by hand).
 FROM crane-bin AS agent-bundle
 COPY --from=agent-runtime / /tmp/rootfs
 RUN cd /tmp/rootfs \
@@ -84,7 +110,7 @@ RUN cd /tmp/rootfs \
 # The operator's container spec sets `command: [/usr/local/bin/agent]`
 # so the image only needs the binary on PATH (no entrypoint mutate).
 RUN crane append \
-      --base debian:bookworm-slim \
+      --base debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 \
       --new_layer /tmp/agent-layer.tar \
       --new_tag kaiad-agent:bundle \
       --output /opt/kaiad-agent.tar
@@ -93,8 +119,7 @@ RUN crane append \
 # Same rationale as the agent: build here so the OCI tarball is baked
 # into the kaiad image and published to the registry on first boot —
 # clusters install the operator from this Kaiad, no GHCR access needed.
-# go.mod requires go 1.26 (newer than the agent's toolchain).
-FROM golang:1.26 AS operator-build
+FROM golang:1.26.12@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS operator-build
 WORKDIR /src
 COPY deploy/operator/go.mod deploy/operator/go.sum ./
 RUN go mod download
@@ -116,14 +141,14 @@ RUN chmod +x /tmp/oprootfs/manager \
 # `crane mutate <base> --append <layer> --entrypoint …` does base-pull +
 # layer-append + config(entrypoint) in one step and writes a pushable
 # tarball — unlike `crane append`, which can't set the entrypoint.
-RUN crane mutate gcr.io/distroless/static:nonroot \
+RUN crane mutate gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 \
       --append /tmp/operator-layer.tar \
       --entrypoint /manager \
       -t kaiad-operator:bundle \
       -o /opt/kaiad-operator.tar
 
 # ── Runtime stage ──────────────────────────────────────────
-FROM node:22-slim AS runtime
+FROM node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS runtime
 WORKDIR /app
 
 RUN corepack enable
@@ -132,7 +157,7 @@ RUN corepack enable
 # git         — build worker: git ls-remote + clone.
 # openssh-client — git over SSH against the service's configured key.
 # ca-certificates — required for HTTPS git pulls and the docker tarball fetch.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
       wget \
       curl \
       git \
@@ -174,9 +199,10 @@ ENV SM_EMBED_WORKER=1
 ENV KAIAD_DATA_DIR=/data
 # Defaults the boot-time publisher reads. Override per environment.
 ENV KAIAD_AGENT_BUNDLE=/opt/kaiad-agent.tar
-ENV KAIAD_AGENT_VERSION=0.1.30
+ARG KAIAD_AGENT_VERSION
+ENV KAIAD_AGENT_VERSION=${KAIAD_AGENT_VERSION}
 ENV KAIAD_OPERATOR_BUNDLE=/opt/kaiad-operator.tar
-ENV KAIAD_OPERATOR_VERSION=0.1.9
+ENV KAIAD_OPERATOR_VERSION=0.1.10
 ENV KAIAD_REGISTRY_INTERNAL=registry:5000
 
 VOLUME ["/data"]

@@ -37,9 +37,11 @@ jobs:
           file: deploy/operator/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          # Version tag only: :latest is never moved by a tag push, so
+          # nothing pulls a new operator by accident through a floating
+          # tag. Pin clusters by tag@digest (2026-12-28).
           tags: |
             ghcr.io/innkeeperdevops/kaiad-operator:${{ steps.ver.outputs.tag }}
-            ghcr.io/innkeeperdevops/kaiad-operator:latest
           provenance: false
 
   chart:

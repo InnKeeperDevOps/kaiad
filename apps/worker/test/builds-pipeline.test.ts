@@ -21,13 +21,18 @@ ports:
 
 // Mutable, hoisted so the vi.mock factories (hoisted above imports) can
 // read it; tests flip these to drive branches.
-const state = vi.hoisted(() => ({
-  yaml: "" as string,
-  yamlThrows: false,
-  dockerCfg: "" as string, // contents of ~/.docker/config.json
-  failCmd: "" as string, // a command substring that should exit non-zero
-  spawns: [] as Array<{ cmd: string; args: string[]; env?: Record<string, string | undefined> }>
-}));
+const state = vi.hoisted(() => {
+  // Read by builds.ts at import time; without it the build-step stage
+  // fails fast and `docker run` is never spawned.
+  process.env.KAIAD_BUILDS_HOST_DIR = "/host/builds";
+  return {
+    yaml: "" as string,
+    yamlThrows: false,
+    dockerCfg: "" as string, // contents of ~/.docker/config.json
+    failCmd: "" as string, // a command substring that should exit non-zero
+    spawns: [] as Array<{ cmd: string; args: string[]; env?: Record<string, string | undefined> }>
+  };
+});
 
 vi.mock("node:child_process", () => ({
   spawn: (cmd: string, args: string[] = [], opts: { env?: Record<string, string | undefined> } = {}) => {
@@ -56,7 +61,7 @@ vi.mock("node:fs", () => {
     writeFile: vi.fn().mockResolvedValue(undefined),
     copyFile: vi.fn().mockResolvedValue(undefined),
     readdir: vi.fn().mockResolvedValue([]),
-    stat: vi.fn().mockResolvedValue({ isDirectory: () => true, size: 1 }),
+    stat: vi.fn().mockResolvedValue({ isDirectory: () => true, isFile: () => true, size: 1 }),
     readFile: vi.fn(async (p: string) => {
       if (String(p).endsWith("/.docker/config.json")) return state.dockerCfg;
       if (String(p).includes("kaiad")) {
@@ -221,6 +226,12 @@ ports:
       return { rows: [] };
     }) as unknown as QueryFn;
     await expect(runDrainOnce(query, logger)).resolves.toBeUndefined();
+    // The build step always re-pulls build.image so a moving tag can't
+    // run from a stale host-cached copy.
+    const run = state.spawns.find((c) => c.cmd === "docker" && c.args[0] === "run");
+    expect(run, "docker run was spawned").toBeDefined();
+    expect(run!.args.slice(0, 4)).toEqual(["run", "--rm", "--pull", "always"]);
+    expect(run!.args).toContain("alpine");
   });
 
   it("runtime build resolves declared dependencies", async () => {
@@ -284,6 +295,7 @@ ports:
 
     const build = state.spawns.find((c) => c.cmd === "docker" && c.args[0] === "build");
     expect(build, "docker build was spawned").toBeDefined();
+    expect(build!.args.slice(0, 2)).toEqual(["build", "--pull"]);
     expect(build!.args).toContain(`APP_IMAGE=panel.dev.kaiad.dev/base-app:${dsha}`);
     expect(build!.env?.DOCKER_CONFIG).toMatch(/docker-build-config$/);
     const push = state.spawns.find((c) => c.cmd === "crane" && c.args.includes("push"));

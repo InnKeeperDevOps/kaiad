@@ -1216,9 +1216,14 @@ async function runBuildContainer(params: {
     ? { ...process.env, DOCKER_CONFIG: buildCfgDir }
     : process.env;
 
+  // `--pull always` so a moving base tag (e.g. `node:22`) picks up the
+  // registry's current image (security patches) instead of a stale
+  // copy cached on the host daemon.
   const dockerArgs = [
     "run",
     "--rm",
+    "--pull",
+    "always",
     "-v",
     `${hostWs}:/workspace`,
     "-v",
@@ -1807,7 +1812,9 @@ async function buildViaDockerfile(params: {
   // the layers and `crane tag` aliases :latest, both via the kaiad
   // registry's own auth surface that doesn't depend on the host
   // docker daemon being logged in.
-  const buildArgs: string[] = ["build", "-f", dockerfilePath, "-t", internalRef];
+  // `--pull` so FROM images are re-resolved against the registry on
+  // every build instead of reusing a stale base cached on the host.
+  const buildArgs: string[] = ["build", "--pull", "-f", dockerfilePath, "-t", internalRef];
   for (const [k, v] of Object.entries(df.args)) {
     buildArgs.push("--build-arg", `${k}=${v}`);
   }

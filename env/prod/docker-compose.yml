@@ -64,6 +64,14 @@ services:
       # run` against the host daemon. Container runs as root, so no
       # group_add needed.
       - /var/run/docker.sock:/var/run/docker.sock
+      # Upstream registry credentials for builds (Docker Hub etc.). The
+      # worker merges $HOME/.docker/config.json into every build's
+      # DOCKER_CONFIG; builds pull bases with --pull / --pull always, so
+      # an authenticated Docker Hub login avoids anonymous rate limits.
+      # Directory mount (not a file) so a missing host file can't turn
+      # into a directory; empty dir = no extra creds. Host file:
+      # data/docker-config/config.json, plain "auths" (no credsStore).
+      - ./data/docker-config:/root/.docker:ro
     # Loopback only. panel.kaiad.dev is served by kaiad-proxy (host
     # network) -> 127.0.0.1:8091; nothing on the LAN should reach the
     # container port directly (2026-11-22 scan found it open on 0.0.0.0).

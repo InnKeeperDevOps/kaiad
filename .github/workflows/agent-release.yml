@@ -80,13 +80,12 @@ jobs:
         run: |
           set -euo pipefail
           out="${IMAGE}:${TAG}"
-          # Push :latest on every tag-push trigger; on manual dispatch
-          # respect the `latest_tag` input.
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            if [ "${LATEST}" = "true" ]; then
-              out="${out}"$'\n'"${IMAGE}:latest"
-            fi
-          else
+          # Tag pushes publish ONLY the version tag (pin by tag@digest).
+          # :latest moves only on a manual dispatch with latest_tag=true,
+          # i.e. deliberately, after the release is verified on dev and
+          # approved for prod (2026-12-28; nothing should pull a new
+          # build by accident through a floating tag).
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${LATEST}" = "true" ]; then
             out="${out}"$'\n'"${IMAGE}:latest"
           fi
           {
